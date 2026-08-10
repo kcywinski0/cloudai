@@ -132,6 +132,21 @@ single_sbatch_opt = click.option(
 )
 
 
+def junit_options(f):
+    f = click.option(
+        "--junit-xml",
+        default=None,
+        type=click.Path(path_type=Path, file_okay=True, dir_okay=False),
+        help="Enable JUnit reporting; relative paths resolve under scenario results (default: junit.xml).",
+    )(f)
+    f = click.option(
+        "--junit-classname",
+        default=None,
+        help="Override JUnit testcase classname.",
+    )(f)
+    return f
+
+
 @click.group(name="CloudAI", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("--log-file", default="debug.log", help="Log file path for storing verbose output.")
 @click.option("--log-level", default="INFO", help="Log level for standard output.")
@@ -174,6 +189,7 @@ def uninstall(system_cfg: Path, tests_dir: Path, scenario_cfg: Path, hook_dir: P
 @output_dir_opt
 @cache_without_check_opt
 @single_sbatch_opt
+@junit_options
 def dry_run(
     system_cfg: Path,
     tests_dir: Path,
@@ -182,6 +198,8 @@ def dry_run(
     output_dir: Path,
     enable_cache_without_check: bool,
     single_sbatch: bool,
+    junit_xml: Path | None,
+    junit_classname: str | None,
 ):
     """Dry run a scenario without executing it."""
     args = argparse.Namespace(
@@ -193,6 +211,8 @@ def dry_run(
         mode="dry-run",
         enable_cache_without_check=enable_cache_without_check,
         single_sbatch=single_sbatch,
+        junit_xml=junit_xml,
+        junit_classname=junit_classname,
     )
     exit(handle_dry_run_and_run(args))
 
@@ -202,6 +222,7 @@ def dry_run(
 @output_dir_opt
 @cache_without_check_opt
 @single_sbatch_opt
+@junit_options
 def run(
     system_cfg: Path,
     tests_dir: Path,
@@ -210,6 +231,8 @@ def run(
     output_dir: Path,
     enable_cache_without_check: bool,
     single_sbatch: bool,
+    junit_xml: Path | None,
+    junit_classname: str | None,
 ):
     """
     Run all the workloads from a scenario.
@@ -225,19 +248,30 @@ def run(
         mode="run",
         enable_cache_without_check=enable_cache_without_check,
         single_sbatch=single_sbatch,
+        junit_xml=junit_xml,
+        junit_classname=junit_classname,
     )
     exit(handle_dry_run_and_run(args))
 
 
 @main.command()
 @common_options
+@junit_options
 @click.option(
     "--result-dir",
     required=True,
     type=click.Path(exists=True, resolve_path=True, path_type=Path, file_okay=False),
     help="Path to a scenario results directory.",
 )
-def generate_report(system_cfg: Path, tests_dir: Path, scenario_cfg: Path, hook_dir: Path | None, result_dir: Path):
+def generate_report(
+    system_cfg: Path,
+    tests_dir: Path,
+    scenario_cfg: Path,
+    hook_dir: Path | None,
+    result_dir: Path,
+    junit_xml: Path | None,
+    junit_classname: str | None,
+):
     """
     Generate a report from the results of a scenario.
 
@@ -250,6 +284,8 @@ def generate_report(system_cfg: Path, tests_dir: Path, scenario_cfg: Path, hook_
         test_scenario=scenario_cfg,
         hook_dir=hook_dir,
         result_dir=result_dir,
+        junit_xml=junit_xml,
+        junit_classname=junit_classname,
     )
     exit(handle_generate_report(args))
 

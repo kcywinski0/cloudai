@@ -19,7 +19,7 @@ import logging
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 import jinja2
 import toml
@@ -28,11 +28,12 @@ from rich.console import Console
 from rich.table import Table
 
 from cloudai.report_generator.dse_report import build_dse_summaries
+from cloudai.report_generator.junit import write_junit
 from cloudai.report_generator.util import load_system_metadata
 from cloudai.util.lazy_imports import lazy
 
-from .core import CommandGenStrategy, Reporter, TestRun, case_name
-from .models.scenario import TestRunDetails
+from .core import EXECUTION_RESULTS_FILE, CommandGenStrategy, ExecutionResults, Reporter, TestRun, case_name
+from .models.scenario import JUnitReportConfig, TestRunDetails
 
 
 @dataclass
@@ -61,6 +62,8 @@ class ReportItem:
 class PerTestReporter(Reporter):
     """Generates reports per test using test-specific reporting strategies."""
 
+    order = 0
+
     def generate(self) -> None:
         self.load_test_runs()
 
@@ -82,6 +85,8 @@ class PerTestReporter(Reporter):
 
 class StatusReporter(Reporter):
     """Generates HTML status reports with system-specific templates."""
+
+    order = 2
 
     @property
     def template_file_path(self) -> Path:
@@ -135,6 +140,27 @@ class StatusReporter(Reporter):
         logging.info(capture.get())
 
 
+class JUnitReporter(Reporter):
+    """Generate native JUnit XML from CloudAI's structured execution results."""
+
+    order = 4
+    hard_failure = True
+    live_snapshots = True
+
+    def generate(self) -> None:
+        results_file = self.results_root / EXECUTION_RESULTS_FILE
+        if not results_file.exists():
+            raise FileNotFoundError(
+                f"{results_file} not found, so no JUnit report can be produced. This file is written by "
+                "'cloudai run'; results directories from older CloudAI versions do not contain it."
+            )
+        self.generate_snapshot(ExecutionResults.from_file(results_file))
+
+    def generate_snapshot(self, document: ExecutionResults) -> None:
+        report_path = write_junit(document, self.results_root, cast(JUnitReportConfig, self.config))
+        logging.info("Generated JUnit report at %s", report_path)
+
+
 class DSEReporter(Reporter):
     """
     Generate DSE-specific scenario artifacts.
@@ -145,6 +171,8 @@ class DSEReporter(Reporter):
     - one best-config TOML per DSE test case iteration at
       `<results>/<dse-case>/<iteration>/<dse-case>.toml`
     """
+
+    order = 3
 
     @property
     def templates_dir(self) -> Path:
@@ -209,6 +237,8 @@ class DSEReporter(Reporter):
 
 class TarballReporter(Reporter):
     """Creates tarballs of results for failed test runs."""
+
+    order = 5
 
     def generate(self) -> None:
         self.load_test_runs()

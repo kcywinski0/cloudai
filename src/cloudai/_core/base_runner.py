@@ -16,18 +16,31 @@
 
 import logging
 import time
+import traceback
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Callable, Dict, Iterator, List
 
 from .base_job import BaseJob
 from .command_gen_strategy import CommandGenStrategy
 from .exceptions import JobFailureError, JobSubmissionError
-from .job_status_result import JobStatusResult
+from .execution import (
+    ExecutionResult,
+    ExecutionResults,
+    ExecutionResultsStore,
+    ExecutionStatus,
+    format_case_name,
+    redact_action,
+)
+from .job_status_result import JobStatusResult, cancelled_result, dry_run_result, error_result
 from .json_gen_strategy import JsonGenStrategy
 from .registry import Registry
 from .system import System
 from .test_scenario import TestRun, TestScenario
+
+CONSTRAINT_CHECK_FAILED = "DSE constraint check failed"
+TERMINAL_STATUSES = frozenset({ExecutionStatus.CANCELLED, ExecutionStatus.CLEANUP_FAILED})
 
 
 class BaseRunner(ABC):
@@ -69,14 +82,186 @@ class BaseRunner(ABC):
         self.testrun_to_job_map: Dict[TestRun, BaseJob] = {}
         logging.debug(f"{self.__class__.__name__} initialized")
         self.shutting_down = False
+        self.result_store = ExecutionResultsStore(output_path, test_scenario.name, system.name)
+        self.result_change_callback: Callable[[ExecutionResults], None] | None = None
+        self.result_started_at: dict[tuple[str, int, int], float] = {}
+        self.seed_execution_results()
+
+    @staticmethod
+    def result_identity(tr: TestRun) -> tuple[str, int, int]:
+        return tr.name, tr.current_iteration, tr.step
+
+    def seed_execution_results(self) -> None:
+        """Persist planned non-DSE iterations before execution starts."""
+        try:
+            self.result_store.seed(
+                ExecutionResult(
+                    name=tr.name,
+                    case_name=format_case_name(tr.name, iteration, 0, {}),
+                    iteration=iteration,
+                    step=0,
+                    status=ExecutionStatus.PENDING,
+                    output_path=str(self.job_output_path(tr, iteration).absolute()),
+                )
+                for tr in self.test_scenario.test_runs
+                if not tr.is_dse_job
+                for iteration in range(tr.iterations)
+            )
+        except Exception:
+            logging.warning(
+                "Failed to persist structured execution results at %s", self.result_store.path, exc_info=True
+            )
+
+    @contextmanager
+    def batched_records(self) -> Iterator[None]:
+        """Collapse a bulk update into a single persist and a single live report refresh."""
+        with self.result_store.defer_saves():
+            yield
+        self.notify_result_change()
+
+    def set_result_change_callback(self, callback: Callable[[ExecutionResults], None]) -> None:
+        """Register a best-effort callback for live report snapshots."""
+        self.result_change_callback = callback
+        self.notify_result_change()
+
+    def notify_result_change(self) -> None:
+        if self.result_change_callback is None or self.result_store.deferred_saves:
+            return
+        try:
+            self.result_change_callback(self.result_store.snapshot())
+        except Exception:
+            logging.warning("Failed to update live execution report snapshot", exc_info=True)
+
+    def record(self, tr: TestRun, status: ExecutionStatus | None = None, **changes: Any) -> None:
+        """Persist one execution result; recording problems never interrupt execution."""
+        try:
+            self.result_store.upsert(self.execution_result(tr, status, **changes))
+            self.notify_result_change()
+        except Exception:
+            logging.warning("Failed to record execution result for %s", tr.name, exc_info=True)
+
+    def set_case_action(self, tr: TestRun, action: dict[str, Any]) -> None:
+        """Attach structured DSE action metadata to an upcoming execution."""
+        self.record(tr, action=redact_action(action))
+
+    def record_dse_step(self, tr: TestRun, action: dict[str, Any], skip_reason: str = "") -> None:
+        """Record a planned DSE step, or the reason it will never run."""
+        self.set_case_action(tr, action)
+        if skip_reason:
+            self.record_skipped(tr, skip_reason)
+
+    def execution_result(self, tr: TestRun, status: ExecutionStatus | None = None, **changes: Any) -> ExecutionResult:
+        """Build the result row for a test run, carrying over whatever an earlier record already established."""
+        existing = self.result_store.get(*self.result_identity(tr))
+        action = changes.pop("action", existing.action if existing else {})
+        output_path = tr.output_path if tr.output_path != Path("") else self.job_output_path(tr)
+        values: dict[str, Any] = {
+            "case_name": format_case_name(tr.name, tr.current_iteration, tr.step, action),
+            "action": action,
+            "output_path": str(output_path.absolute()),
+            **changes,
+        }
+        if status is not None:
+            values["status"] = status
+        if existing is not None:
+            return existing.model_copy(update=values)
+        values.setdefault("status", ExecutionStatus.PENDING)
+        return ExecutionResult(name=tr.name, iteration=tr.current_iteration, step=tr.step, **values)
+
+    def record_execution_started(self, tr: TestRun) -> None:
+        self.result_started_at[self.result_identity(tr)] = time.monotonic()
+        self.record(tr, ExecutionStatus.RUNNING)
+
+    def record_execution_finished(
+        self,
+        tr: TestRun,
+        status: ExecutionStatus,
+        message: str = "",
+        error_type: str = "",
+        traceback_text: str = "",
+        job_id: str = "",
+        backend_state: str = "",
+        backend_exit_code: str = "",
+        duration_seconds: float | None = None,
+    ) -> None:
+        identity = self.result_identity(tr)
+        started_at = self.result_started_at.pop(identity, None)
+        if duration_seconds is None:
+            duration_seconds = max(0.0, time.monotonic() - started_at) if started_at is not None else 0.0
+        existing = self.result_store.get(*identity)
+        # The first terminal outcome is the truthful one: a later, more generic status must not paper over it.
+        if existing is not None and existing.status in TERMINAL_STATUSES and status != existing.status:
+            return
+        self.record(
+            tr,
+            status,
+            duration_seconds=duration_seconds,
+            message=message,
+            error_type=error_type,
+            traceback=traceback_text,
+            job_id=job_id,
+            backend_state=backend_state,
+            backend_exit_code=backend_exit_code,
+        )
+
+    def record_skipped(self, tr: TestRun, message: str) -> None:
+        tr.output_path = self.job_output_path(tr)
+        self.record_execution_finished(tr, ExecutionStatus.SKIPPED, message=message, error_type="cloudai.skip")
+
+    def completed_test_runs(self, job: BaseJob) -> list[TestRun]:
+        """Return executions represented by one backend job."""
+        return [job.test_run]
+
+    def record_job_result(
+        self,
+        job: BaseJob,
+        result: JobStatusResult,
+        test_run: TestRun | None = None,
+        traceback_text: str = "",
+    ) -> None:
+        """Record a result with shared backend job metadata."""
+        self.record_execution_finished(
+            test_run or job.test_run,
+            result.status,
+            message=result.error_message,
+            error_type=result.error_type,
+            traceback_text=traceback_text,
+            job_id=str(job.id),
+            backend_state=job.backend_state,
+            backend_exit_code=job.backend_exit_code,
+            duration_seconds=job.duration_seconds,
+        )
+
+    def record_all_job_results(self, job: BaseJob, result: JobStatusResult, traceback_text: str = "") -> None:
+        """Record one outcome against every execution the job represents."""
+        with self.batched_records():
+            for test_run in self.completed_test_runs(job):
+                self.record_job_result(job, result, test_run, traceback_text)
+
+    def record_job_error(self, job: BaseJob, error: BaseException, status: ExecutionStatus) -> None:
+        self.record_all_job_results(job, error_result(error, status), traceback.format_exc())
+
+    def record_active_error(self, error: BaseException) -> None:
+        result = error_result(error, ExecutionStatus.ERROR)
+        traceback_text = traceback.format_exc()
+        with self.batched_records():
+            for job in list(self.jobs):
+                for test_run in self.completed_test_runs(job):
+                    current = self.result_store.get(*self.result_identity(test_run))
+                    if current is not None and current.status == ExecutionStatus.RUNNING:
+                        self.record_job_result(job, result, test_run, traceback_text)
 
     def shutdown(self):
         """Gracefully shut down the runner, terminating all outstanding jobs."""
         self.shutting_down = True
         logging.info("Terminating all jobs...")
-        for job in self.jobs:
-            logging.info(f"Terminating job {job.id} for test {job.test_run.name}")
-            self.system.kill(job)
+        result = cancelled_result()
+        with self.batched_records():
+            for job in self.jobs:
+                logging.info(f"Terminating job {job.id} for test {job.test_run.name}")
+                for test_run in self.completed_test_runs(job):
+                    self.record_job_result(job, result, test_run)
+                self.system.kill(job)
         logging.info("Waiting for all jobs to be killed.")
 
     def run(self):
@@ -84,17 +269,23 @@ class BaseRunner(ABC):
         if self.shutting_down:
             return
 
-        total_tests = len(self.test_scenario.test_runs)
-        dependency_free_trs = self.find_dependency_free_tests()
-        for tr in dependency_free_trs:
-            self.submit_test(tr)
+        try:
+            total_tests = len(self.test_scenario.test_runs)
+            dependency_free_trs = self.find_dependency_free_tests()
+            for tr in dependency_free_trs:
+                self.submit_test(tr)
 
-        logging.debug(f"Total tests: {total_tests}, dependency free tests: {[tr.name for tr in dependency_free_trs]}")
-        while self.jobs:
-            self.check_start_post_init_dependencies()
-            self.monitor_jobs()
-            logging.debug(f"sleeping for {self.monitor_interval} seconds")
-            time.sleep(self.monitor_interval)
+            logging.debug(
+                f"Total tests: {total_tests}, dependency free tests: {[tr.name for tr in dependency_free_trs]}"
+            )
+            while self.jobs:
+                self.check_start_post_init_dependencies()
+                self.monitor_jobs()
+                logging.debug(f"sleeping for {self.monitor_interval} seconds")
+                time.sleep(self.monitor_interval)
+        except BaseException as error:
+            self.record_active_error(error)
+            raise
 
     def submit_test(self, tr: TestRun):
         """
@@ -105,14 +296,25 @@ class BaseRunner(ABC):
         """
         tr.output_path = self.get_job_output_path(tr)
         logging.info(f"Starting test: {tr.name} (results at: {tr.output_path})")
-        self.on_job_submit(tr)
+        self.record_execution_started(tr)
         try:
+            self.on_job_submit(tr)
             job = self._submit_test(tr)
             self.jobs.append(job)
             self.testrun_to_job_map[tr] = job
-        except JobSubmissionError as e:
-            logging.error(e)
-            exit(1)
+        except BaseException as error:
+            setup_failure = error_result(error, ExecutionStatus.SETUP_FAILED)
+            self.record_execution_finished(
+                tr,
+                setup_failure.status,
+                message=setup_failure.error_message,
+                error_type=setup_failure.error_type,
+                traceback_text=traceback.format_exc(),
+            )
+            if isinstance(error, JobSubmissionError):
+                logging.error(error)
+                exit(1)
+            raise
 
     def on_job_submit(self, tr: TestRun) -> None:
         return
@@ -194,6 +396,14 @@ class BaseRunner(ABC):
 
         return dependency_free_tests
 
+    def job_output_path(self, tr: TestRun, iteration: int | None = None) -> Path:
+        """Return the output directory a given test run maps to, without creating it."""
+        job_output_path = self.scenario_root / tr.name / str(tr.current_iteration if iteration is None else iteration)
+        # here it is required to check DSE as step number because test_definition object is not a DSE object anymore
+        if tr.step > 0:
+            job_output_path = job_output_path / str(tr.step)
+        return job_output_path
+
     def get_job_output_path(self, tr: TestRun) -> Path:
         """
         Generate and ensure the existence of the output directory for a given test.
@@ -215,10 +425,7 @@ class BaseRunner(ABC):
         if not self.scenario_root.exists():
             self.scenario_root.mkdir()
 
-        job_output_path = self.scenario_root / tr.name / str(tr.current_iteration)
-        # here it is required to check DSE as step number because test_definition object is not a DSE object anymore
-        if tr.step > 0:
-            job_output_path = job_output_path / str(tr.step)
+        job_output_path = self.job_output_path(tr)
 
         if not job_output_path.exists():
             try:
@@ -243,14 +450,25 @@ class BaseRunner(ABC):
 
             if is_completed:
                 logging.debug(f"Job {job.id} for test {job.test_run.name} completed ({self.mode=}, {is_completed=})")
-                self.on_job_completion(job)
+                try:
+                    self.on_job_completion(job)
+                except BaseException as error:
+                    self.record_job_error(job, error, ExecutionStatus.CLEANUP_FAILED)
+                    raise
 
                 if self.mode == "dry-run":
                     successful_jobs_count += 1
+                    self.record_all_job_results(job, dry_run_result())
                     self.handle_job_completion(job)
                 else:
+                    job_status_result = self.get_job_status(job)
+                    if job.terminated_by_dependency:
+                        job_status_result = JobStatusResult(
+                            is_successful=True,
+                            error_message="Expected end_post_comp dependency termination observed",
+                        )
+                    self.record_all_job_results(job, job_status_result)
                     if self.test_scenario.job_status_check:
-                        job_status_result = self.get_job_status(job)
                         if job_status_result.is_successful:
                             successful_jobs_count += 1
                             self.handle_job_completion(job)
@@ -263,7 +481,6 @@ class BaseRunner(ABC):
                             self.shutdown()
                             raise JobFailureError(job.test_run.name, error_message, job_status_result.error_message)
                     else:
-                        job_status_result = self.get_job_status(job)
                         if not job_status_result.is_successful:
                             error_message = (
                                 f"Job {job.id} for test {job.test_run.name} failed: {job_status_result.error_message}"
@@ -277,22 +494,28 @@ class BaseRunner(ABC):
     def get_runner_job_status(self, job: BaseJob) -> JobStatusResult:
         return JobStatusResult(is_successful=True)
 
-    def get_job_status(self, job: BaseJob) -> JobStatusResult:
+    def refine_failure(self, job: BaseJob, result: JobStatusResult) -> JobStatusResult:
+        """Let a backend describe an already-failed result more precisely; never changes success or failure."""
+        return result
+
+    def get_job_status(self, job: BaseJob, test_run: TestRun | None = None) -> JobStatusResult:
         """
         Retrieve the job status from a specified output directory.
 
         Args:
             job (BaseJob): The job to be checked.
+            test_run (TestRun | None): Workload execution represented by the job; defaults to the job's test run.
 
         Returns:
             JobStatusResult: The result containing the job status and an optional error message.
         """
         runner_job_status_result = self.get_runner_job_status(job)
-        workload_run_results = job.test_run.test.was_run_successful(job.test_run)
+        test_run = test_run or job.test_run
+        workload_run_results = test_run.test.was_run_successful(test_run)
         if not runner_job_status_result.is_successful:
-            return runner_job_status_result
+            return self.refine_failure(job, runner_job_status_result)
         if not workload_run_results.is_successful:
-            return workload_run_results
+            return self.refine_failure(job, workload_run_results)
         return JobStatusResult(is_successful=True)
 
     def handle_job_completion(self, completed_job: BaseJob):

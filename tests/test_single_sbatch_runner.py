@@ -24,7 +24,7 @@ import pandas as pd
 import pytest
 import toml
 
-from cloudai.core import Registry, System, TestRun, TestScenario
+from cloudai.core import ExecutionResults, ExecutionStatus, Registry, System, TestRun, TestScenario
 from cloudai.systems.slurm import SingleSbatchRunner, SlurmJob, SlurmJobMetadata, SlurmSystem
 from cloudai.workloads.nccl_test import NCCLCmdArgs, NCCLTestDefinition
 from cloudai.workloads.nccl_test.slurm_command_gen_strategy import NcclTestSlurmCommandGenStrategy
@@ -532,7 +532,9 @@ def test_on_job_completion_cleans_all_effective_test_runs(
 
 
 def test_run_tracks_and_cancels_job_on_shutdown(sleep_tr: TestRun, slurm_system: SlurmSystem) -> None:
-    tc = TestScenario(name="tc", test_runs=[sleep_tr])
+    another_tr = copy.deepcopy(sleep_tr)
+    another_tr.name = "another_sleep_test"
+    tc = TestScenario(name="tc", test_runs=[sleep_tr, another_tr])
     runner = SingleSbatchRunner(mode="run", system=slurm_system, test_scenario=tc, output_path=slurm_system.output_path)
     job = SlurmJob(sleep_tr, id=123)
     runner._submit_test = Mock(return_value=job)
@@ -553,6 +555,9 @@ def test_run_tracks_and_cancels_job_on_shutdown(sleep_tr: TestRun, slurm_system:
 
     kill.assert_called_once_with(job)
     assert runner.jobs == []
+    assert {result.status for result in ExecutionResults.from_file(runner.result_store.path).results} == {
+        ExecutionStatus.CANCELLED
+    }
 
 
 def test_run_cancels_job_when_shutdown_occurs_during_submission(sleep_tr: TestRun, slurm_system: SlurmSystem) -> None:

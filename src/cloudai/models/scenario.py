@@ -175,6 +175,27 @@ class ReportConfig(BaseModel):
     enable: bool = False
 
 
+class JUnitReportConfig(ReportConfig):
+    """
+    Configuration for native JUnit XML generation.
+
+    Attributes
+        output (str): Report path, relative to the scenario result directory unless absolute.
+        classname (str | None): JUnit testcase classname; defaults to ``cloudai.<system>.<scenario>``.
+        max_text_chars (int): Bound on every piece of report text except tracebacks: names, paths, and messages.
+        max_traceback_chars (int): Bound on the traceback body of a failing case.
+        max_file_size_bytes (int): Size the serialized report is degraded to fit within.
+        redact_secrets (bool): Whether credential-looking values are replaced before being written.
+    """
+
+    output: str = Field(default="junit.xml", min_length=1)
+    classname: str | None = Field(default=None, min_length=1)
+    max_text_chars: int = Field(default=16_384, ge=256, le=1_000_000)
+    max_traceback_chars: int = Field(default=65_536, ge=256, le=4_000_000)
+    max_file_size_bytes: int = Field(default=29 * 1024 * 1024, ge=1024, le=30 * 1024 * 1024)
+    redact_secrets: bool = True
+
+
 class TestScenarioModel(BaseModel):
     """Model for test scenario."""
 

@@ -21,7 +21,7 @@ import signal
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, cast
 from unittest.mock import Mock
 
 import toml
@@ -31,6 +31,7 @@ from cloudai.configurator.env_params import validate_domain_randomization_active
 from cloudai.core import (
     BaseInstaller,
     CloudAIGymEnv,
+    ExecutionResults,
     Installable,
     InstallStatusResult,
     MissingTestError,
@@ -42,7 +43,7 @@ from cloudai.core import (
     TestScenario,
     TestScenarioParsingError,
 )
-from cloudai.models.scenario import ReportConfig
+from cloudai.models.scenario import JUnitReportConfig, ReportConfig
 from cloudai.models.workload import TestDefinition
 from cloudai.parser import HOOK_ROOT
 from cloudai.systems.slurm import SingleSbatchRunner, SlurmSystem
@@ -202,8 +203,10 @@ def generate_reports(
     test_scenario: TestScenario,
     result_dir: Path,
     error: BaseException | None = None,
-) -> None:
+) -> set[str]:
+    """Generate all enabled scenario reports, returning the names of the ones that failed."""
     registry = Registry()
+    failed: set[str] = set()
 
     if error is not None:
         _record_run_failure(result_dir, error)
@@ -211,11 +214,7 @@ def generate_reports(
     for name, reporter_class in registry.ordered_scenario_reports():
         logging.debug(f"Generating report '{name}' ({reporter_class.__name__})")
 
-        cfg = registry.report_configs.get(name, ReportConfig(enable=False))
-        if scenario_cfg := test_scenario.reports.get(name):
-            cfg = scenario_cfg
-        elif isinstance(system, SlurmSystem) and system.reports and name in system.reports:
-            cfg = system.reports[name]
+        cfg = resolve_report_config(system, test_scenario, name)
         logging.debug(f"Report '{name}' config is: {cfg.model_dump_json(indent=None)}")
 
         if not cfg.enable:
@@ -226,13 +225,57 @@ def generate_reports(
             reporter = reporter_class(system, test_scenario, result_dir, cfg)
             reporter.generate()
         except Exception as e:
+            failed.add(name)
             logging.warning(f"Error generating report '{name}', see debug log for details")
             logging.debug(e, exc_info=True)
+    return failed
+
+
+def resolve_report_config(system: System, test_scenario: TestScenario, name: str) -> ReportConfig:
+    """Resolve report configuration using scenario, system, then registry precedence."""
+    if scenario_cfg := test_scenario.reports.get(name):
+        return scenario_cfg
+    if isinstance(system, SlurmSystem) and system.reports and name in system.reports:
+        return system.reports[name]
+    return Registry().report_configs.get(name, ReportConfig(enable=False))
+
+
+def apply_junit_cli_options(system: System, test_scenario: TestScenario, args: argparse.Namespace) -> None:
+    """Apply explicit JUnit CLI overrides at scenario-report precedence."""
+    if args.junit_xml is None and args.junit_classname is None:
+        return
+    existing = cast(JUnitReportConfig, resolve_report_config(system, test_scenario, "junit"))
+    values: dict[str, object] = {"enable": True}
+    if args.junit_xml is not None:
+        values["output"] = str(args.junit_xml)
+    if args.junit_classname is not None:
+        values["classname"] = args.junit_classname
+    test_scenario.reports["junit"] = existing.model_copy(update=values)
+
+
+def configure_live_reports(runner: Runner) -> None:
+    """Refresh every enabled report that supports live snapshots whenever structured state changes."""
+    system, test_scenario = runner.runner.system, runner.runner.test_scenario
+    reporters = [
+        reporter_class(system, test_scenario, runner.runner.scenario_root, cfg)
+        for name, reporter_class in Registry().ordered_scenario_reports()
+        if reporter_class.live_snapshots and (cfg := resolve_report_config(system, test_scenario, name)).enable
+    ]
+    if not reporters:
+        return
+
+    def refresh(document: ExecutionResults) -> None:
+        for reporter in reporters:
+            reporter.generate_snapshot(document)
+
+    runner.runner.set_result_change_callback(refresh)
 
 
 def handle_non_dse_job(runner: Runner, args: argparse.Namespace) -> None:
-    runner.run()
-    generate_reports(runner.runner.system, runner.runner.test_scenario, runner.runner.scenario_root)
+    try:
+        runner.run()
+    finally:
+        generate_reports(runner.runner.system, runner.runner.test_scenario, runner.runner.scenario_root)
     logging.info("All jobs are complete.")
 
 
@@ -259,6 +302,8 @@ def _setup_system_and_scenario(
         return None
 
     assert test_scenario is not None
+
+    apply_junit_cli_options(system, test_scenario, args)
 
     if args.output_dir:
         system.output_path = args.output_dir.absolute()
@@ -340,6 +385,7 @@ def handle_dry_run_and_run(args: argparse.Namespace) -> int:
     logging.info(test_scenario.pretty_print())
 
     runner = Runner(args.mode, system, test_scenario)
+    configure_live_reports(runner)
     register_signal_handlers(runner.cancel_on_signal)
     logging.info(f"Scenario results will be stored at: {runner.runner.scenario_root}")
 
@@ -366,11 +412,14 @@ def handle_generate_report(args: argparse.Namespace) -> int:
     system, _, test_scenario = parser.parse(args.tests_dir, args.test_scenario)
     assert test_scenario is not None
 
-    generate_reports(system, test_scenario, args.result_dir)
+    apply_junit_cli_options(system, test_scenario, args)
+
+    failed_reports = generate_reports(system, test_scenario, args.result_dir)
 
     logging.debug("Report generation completed.")
 
-    return 0
+    reports = Registry().scenario_reports
+    return 1 if any(reports[name].hard_failure for name in failed_reports) else 0
 
 
 def expand_file_list(root: Path, glob: str = "*.toml") -> tuple[int, List[Path]]:

@@ -20,10 +20,11 @@ import copy
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import toml
 
+from .execution import ExecutionResults
 from .system import System
 from .test_scenario import TestRun, TestScenario
 
@@ -42,7 +43,18 @@ def case_name(tr: TestRun) -> str:
 
 
 class Reporter(ABC):
-    """Abstract base class for all reporters."""
+    """
+    Abstract base class for all reporters.
+
+    Class attributes
+        order (int): Relative position in the scenario report sequence; lower runs first.
+        hard_failure (bool): Whether failing to generate this report makes `generate-report` exit nonzero.
+        live_snapshots (bool): Whether this report is refreshed during execution as results change.
+    """
+
+    order: ClassVar[int] = 1
+    hard_failure: ClassVar[bool] = False
+    live_snapshots: ClassVar[bool] = False
 
     def __init__(self, system: System, test_scenario: TestScenario, results_root: Path, config: ReportConfig) -> None:
         self.system = system
@@ -83,3 +95,7 @@ class Reporter(ABC):
     def generate(self) -> None:
         """Generate the report."""
         ...
+
+    def generate_snapshot(self, document: ExecutionResults) -> None:
+        """Refresh this report from in-flight results; only called when ``live_snapshots`` is set."""
+        self.generate()

@@ -18,11 +18,24 @@ import copy
 import logging
 import time
 from datetime import timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Generator, Optional, cast
 
 from cloudai.configurator import CloudAIGymEnv, TrajectoryEntry
-from cloudai.core import BaseJob, JobIdRetrievalError, Registry, System, TestRun, TestScenario
+from cloudai.core import (
+    CONSTRAINT_CHECK_FAILED,
+    BaseJob,
+    ExecutionStatus,
+    JobIdRetrievalError,
+    Registry,
+    System,
+    TestRun,
+    TestScenario,
+    cancelled_result,
+    dry_run_result,
+    error_result,
+)
 from cloudai.util import CommandShell, format_time_limit, parse_time_limit
 
 from .slurm_command_gen_strategy import SlurmCommandGenStrategy
@@ -105,7 +118,7 @@ class SingleSbatchRunner(SlurmRunner):
         return max_nodes, node_list
 
     def aux_commands(self) -> list[str]:
-        tr = copy.deepcopy(next(self.all_trs))
+        tr = copy.deepcopy(self.all_trs[0])
         tr.output_path = self.scenario_root
         max_nodes, _ = self.extract_sbatch_nodes_spec()
         tr.num_nodes = max_nodes
@@ -129,8 +142,9 @@ class SingleSbatchRunner(SlurmRunner):
             next_tr = tr.apply_params_set(combination)
             next_tr.step = idx + 1
             next_tr.output_path = self.get_job_output_path(next_tr)
-
-            if next_tr.test.constraint_check(next_tr, self.system):
+            allowed = next_tr.test.constraint_check(next_tr, self.system)
+            self.record_dse_step(next_tr, combination, skip_reason="" if allowed else CONSTRAINT_CHECK_FAILED)
+            if allowed:
                 yield next_tr
 
     def get_global_env_vars(self) -> str:
@@ -170,26 +184,45 @@ class SingleSbatchRunner(SlurmRunner):
         content.append("")
         return "\n".join(content)
 
-    @property
-    def all_trs(self) -> Generator[TestRun, None, None]:
-        for tr in self.test_scenario.test_runs:
-            if tr.is_dse_job:
-                for _tr in self.unroll_dse(tr):
-                    yield _tr
-            else:
-                tr.output_path = self.get_job_output_path(tr)
-                yield tr
+    @cached_property
+    def all_trs(self) -> list[TestRun]:
+        expanded_test_runs: list[TestRun] = []
+        with self.batched_records():
+            for tr in self.test_scenario.test_runs:
+                if tr.is_dse_job:
+                    expanded_test_runs.extend(self.unroll_dse(tr))
+                else:
+                    tr.output_path = self.get_job_output_path(tr)
+                    expanded_test_runs.append(tr)
+        return expanded_test_runs
 
     def run(self):
         if self.shutting_down:
             return
 
         self.scenario_root.mkdir(parents=True, exist_ok=True)
+        test_runs = self.all_trs
+        with self.batched_records():
+            for test_run in test_runs:
+                self.record_execution_started(test_run)
         tr = self.test_scenario.test_runs[0]
-        job = self._submit_test(tr)
+        try:
+            job = self._submit_test(tr)
+        except BaseException as error:
+            setup_failure = error_result(error, ExecutionStatus.SETUP_FAILED)
+            with self.batched_records():
+                for test_run in test_runs:
+                    self.record_execution_finished(
+                        test_run,
+                        setup_failure.status,
+                        message=setup_failure.error_message,
+                        error_type=setup_failure.error_type,
+                    )
+            raise
         self.jobs.append(job)
 
         if self.shutting_down:
+            self.record_all_job_results(job, cancelled_result())
             self.system.kill(job)
 
         is_completed = False
@@ -205,6 +238,10 @@ class SingleSbatchRunner(SlurmRunner):
         self.handle_dse()
 
         self.on_job_completion(job)
+        with self.batched_records():
+            for test_run in test_runs:
+                result = dry_run_result() if self.mode == "dry-run" else self.get_job_status(job, test_run)
+                self.record_job_result(job, result, test_run)
 
     def handle_dse(self):
         registry = Registry()
@@ -236,7 +273,7 @@ class SingleSbatchRunner(SlurmRunner):
                 )
 
     def completed_test_runs(self, job: BaseJob) -> list[TestRun]:
-        return list(self.all_trs)
+        return self.all_trs
 
     def _submit_test(self, tr: TestRun) -> SlurmJob:
         with open(self.scenario_root / "cloudai_sbatch_script.sh", "w") as f:

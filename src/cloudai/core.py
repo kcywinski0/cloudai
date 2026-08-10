@@ -19,7 +19,7 @@
 from ._core.base_installer import BaseInstaller
 from ._core.base_job import BaseJob
 from ._core.base_reporter import Reporter, case_name
-from ._core.base_runner import BaseRunner
+from ._core.base_runner import CONSTRAINT_CHECK_FAILED, BaseRunner
 from ._core.base_system_parser import BaseSystemParser
 from ._core.command_gen_strategy import CommandGenStrategy
 from ._core.exceptions import (
@@ -29,6 +29,18 @@ from ._core.exceptions import (
     TestConfigParsingError,
     TestScenarioParsingError,
     format_validation_error,
+)
+from ._core.execution import (
+    EXECUTION_RESULTS_FILE,
+    SENSITIVE_KEY_RE,
+    SENSITIVE_KEYWORDS,
+    ExecutionResult,
+    ExecutionResults,
+    ExecutionResultsStore,
+    ExecutionStatus,
+    format_action_value,
+    format_case_name,
+    redact_action,
 )
 from ._core.grader import Grader
 from ._core.grading_strategy import GradingStrategy
@@ -42,7 +54,13 @@ from ._core.installables import (
     PythonEnvironment,
     PythonExecutable,
 )
-from ._core.job_status_result import JobStatusResult
+from ._core.job_status_result import (
+    JobStatusResult,
+    cancelled_result,
+    cleanup_failed_result,
+    dry_run_result,
+    error_result,
+)
 from ._core.json_gen_strategy import JsonGenStrategy
 from ._core.registry import Registry
 from ._core.report_generation_strategy import ReportGenerationStrategy
@@ -66,7 +84,11 @@ from .test_parser import TestParser
 from .test_scenario_parser import TestScenarioParser
 
 __all__ = [
+    "CONSTRAINT_CHECK_FAILED",
+    "EXECUTION_RESULTS_FILE",
     "METRIC_ERROR",
+    "SENSITIVE_KEYWORDS",
+    "SENSITIVE_KEY_RE",
     "BaseAgent",
     "BaseAgentConfig",
     "BaseInstaller",
@@ -79,6 +101,10 @@ __all__ = [
     "CommandGenStrategy",
     "DockerImage",
     "Encoding",
+    "ExecutionResult",
+    "ExecutionResults",
+    "ExecutionResultsStore",
+    "ExecutionStatus",
     "File",
     "GitRepo",
     "Grader",
@@ -119,6 +145,13 @@ __all__ = [
     "TestScenario",
     "TestScenarioParser",
     "TestScenarioParsingError",
+    "cancelled_result",
     "case_name",
+    "cleanup_failed_result",
+    "dry_run_result",
+    "error_result",
+    "format_action_value",
+    "format_case_name",
     "format_validation_error",
+    "redact_action",
 ]

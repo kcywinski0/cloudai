@@ -25,6 +25,7 @@ import pytest
 from pydantic import Field
 
 from cloudai.cli.handlers import (
+    apply_junit_cli_options,
     handle_dse_job,
     validate_domain_randomization_active,
     verify_system_configs,
@@ -44,7 +45,7 @@ from cloudai.core import (
     TestScenario,
     TestScenarioParsingError,
 )
-from cloudai.models.scenario import ReportConfig
+from cloudai.models.scenario import JUnitReportConfig, ReportConfig
 from cloudai.reporter import StatusReporter
 from cloudai.systems.slurm.slurm_system import SlurmSystem
 
@@ -52,6 +53,41 @@ from cloudai.systems.slurm.slurm_system import SlurmSystem
 class StubAgentConfig(BaseAgentConfig):
     knob: int = 0
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def test_apply_junit_cli_options_enables_scenario_override(tmp_path: Path, slurm_system: SlurmSystem) -> None:
+    scenario = TestScenario(name="scenario", test_runs=[])
+
+    apply_junit_cli_options(
+        slurm_system,
+        scenario,
+        argparse.Namespace(junit_xml=tmp_path / "custom.xml", junit_classname="custom.classname"),
+    )
+
+    config = scenario.reports["junit"]
+    assert isinstance(config, JUnitReportConfig)
+    assert config.enable is True
+    assert config.output == str(tmp_path / "custom.xml")
+    assert config.classname == "custom.classname"
+
+
+def test_apply_junit_cli_options_preserves_system_config(slurm_system: SlurmSystem) -> None:
+    slurm_system.reports = {
+        "junit": JUnitReportConfig(classname="system.classname", max_text_chars=512, redact_secrets=False)
+    }
+    scenario = TestScenario(name="scenario", test_runs=[])
+
+    apply_junit_cli_options(
+        slurm_system,
+        scenario,
+        argparse.Namespace(junit_xml=Path("custom.xml"), junit_classname=None),
+    )
+
+    config = scenario.reports["junit"]
+    assert isinstance(config, JUnitReportConfig)
+    assert config.classname == "system.classname"
+    assert config.max_text_chars == 512
+    assert config.redact_secrets is False
 
 
 class StubAgent(BaseAgent):

@@ -90,6 +90,9 @@ cloudai generate-report\
 
 Generated artifacts depend on the scenario contents:
 
+- Every execution writes structured outcomes to `execution-results.json`.
+- When `[reports].junit` is enabled, native JUnit XML is written to `junit.xml` by default. Use `--junit-xml` and
+  `--junit-classname` to enable or override it from `run`, `dry-run`, or `generate-report`.
 - A plain scenario status report is written as `<scenario>.html`.
 - If the scenario contains DSE test cases, an additional DSE-specific report is written as `<scenario>-dse-report.html`.
 - For DSE runs, the best discovered test configuration is also written as `<dse-case>/<iteration>/<dse-case>.toml`.

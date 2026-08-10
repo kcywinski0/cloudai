@@ -21,7 +21,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from cloudai.core import METRIC_ERROR, BaseRunner, Registry, TestRun
+from cloudai.core import CONSTRAINT_CHECK_FAILED, METRIC_ERROR, BaseRunner, Registry, TestRun
 from cloudai.util.lazy_imports import lazy
 
 from .base_agent import RewardOverrides
@@ -146,6 +146,7 @@ class CloudAIGymEnv(BaseGym):
         sampled_env_params = self.params.sample(trial) if self.params else {}
         info: dict[str, Any] = {"env_params": sampled_env_params} if self.params is not None else {}
         self.test_run = self.test_run.apply_params_set(action, env_params=sampled_env_params)
+        self.runner.record_dse_step(self.test_run, action)
 
         cached_result = self.get_cached_trajectory_result(action, sampled_env_params)
 
@@ -164,11 +165,13 @@ class CloudAIGymEnv(BaseGym):
                     env_params=sampled_env_params,
                 )
             )
+            self.runner.record_skipped(self.test_run, "Result reused from DSE trajectory cache")
 
             return cached_result.observation, cached_result.reward, False, info
 
         if not self.test_run.test.constraint_check(self.test_run, self.runner.system):
             logging.info("Constraint check failed. Skipping step.")
+            self.runner.record_dse_step(self.test_run, action, skip_reason=CONSTRAINT_CHECK_FAILED)
             return [-1.0], self.rewards.constraint_failure, True, info
 
         new_tr = copy.deepcopy(self.test_run)

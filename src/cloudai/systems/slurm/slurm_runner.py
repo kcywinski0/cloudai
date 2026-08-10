@@ -21,7 +21,17 @@ from typing import cast
 
 import toml
 
-from cloudai.core import BaseJob, BaseRunner, JobIdRetrievalError, System, TestRun, TestScenario
+from cloudai.core import (
+    BaseJob,
+    BaseRunner,
+    ExecutionStatus,
+    JobIdRetrievalError,
+    JobStatusResult,
+    System,
+    TestRun,
+    TestScenario,
+    cleanup_failed_result,
+)
 from cloudai.util import CommandShell
 
 from .slurm_command_gen_strategy import SlurmCommandGenStrategy
@@ -77,9 +87,6 @@ class SlurmRunner(BaseRunner):
         cmd_gen = self.get_cmd_gen_strategy(self.system, tr)
         cmd_gen.store_test_run()
 
-    def completed_test_runs(self, job: BaseJob) -> list[TestRun]:
-        return [cast(SlurmJob, job).test_run]
-
     def on_job_completion(self, job: BaseJob) -> None:
         logging.debug(f"Job completion callback for job {job.id}")
         self.system.complete_job(cast(SlurmJob, job))
@@ -87,8 +94,30 @@ class SlurmRunner(BaseRunner):
         for tr in self.completed_test_runs(job):
             try:
                 self.get_cmd_gen_strategy(self.system, tr).cleanup_job_artifacts()
-            except Exception:
+            except Exception as error:
                 logging.warning(f"Cleanup failed for test run at {tr.output_path}", exc_info=True)
+                self.record_job_result(job, cleanup_failed_result(f"{tr.name}: {error}"), tr)
+
+    def refine_failure(self, job: BaseJob, result: JobStatusResult) -> JobStatusResult:
+        """Describe a failure with the Slurm job state; the pass or fail verdict itself is left untouched."""
+        if self.mode == "dry-run":
+            return result
+
+        state = job.backend_state.upper().rstrip("+")
+        if state in {"", "COMPLETED"}:
+            return result
+        status = {
+            "TIMEOUT": ExecutionStatus.TIMED_OUT,
+            "CANCELLED": ExecutionStatus.CANCELLED,
+            "FAILED": ExecutionStatus.FAILED,
+        }.get(state, ExecutionStatus.ERROR)
+        return JobStatusResult(
+            is_successful=False,
+            error_message=f"{result.error_message} (Slurm job {job.id} state {state}, "
+            f"exit code {job.backend_exit_code or 'unknown'})",
+            status=status,
+            error_type=result.error_type or f"slurm.{state}",
+        )
 
     def _mock_job_metadata(self) -> SlurmStepMetadata:
         return SlurmStepMetadata(
@@ -129,3 +158,6 @@ class SlurmRunner(BaseRunner):
         logging.debug(f"Storing job metadata for job {job.id} to {slurm_job_file}")
         with slurm_job_file.open("w") as job_file:
             toml.dump(job_meta.model_dump(), job_file)
+        job.backend_state = job_meta.state
+        job.backend_exit_code = job_meta.exit_code
+        job.duration_seconds = float(job_meta.elapsed_time_sec)

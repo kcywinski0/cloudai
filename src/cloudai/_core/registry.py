@@ -272,15 +272,7 @@ class Registry(metaclass=Singleton):
         self.report_configs[name] = config
 
     def ordered_scenario_reports(self) -> list[tuple[str, type[Reporter]]]:
-        def report_order(k: str) -> int:
-            return {
-                "per_test": 0,  # first
-                "status": 2,
-                "dse": 3,
-                "tarball": 4,  # last
-            }.get(k, 1)
-
-        return sorted(self.scenario_reports.items(), key=lambda kv: report_order(kv[0]))
+        return sorted(self.scenario_reports.items(), key=lambda kv: kv[1].order)
 
     def add_reward_function(self, name: str, value: RewardFunction) -> None:
         if name in self.reward_functions_map:

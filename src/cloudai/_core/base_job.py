@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
-# Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,3 +27,6 @@ class BaseJob:
     test_run: TestRun
     id: Union[str, int]
     terminated_by_dependency: bool = field(default=False, init=False)
+    backend_state: str = field(default="", init=False)
+    backend_exit_code: str = field(default="", init=False)
+    duration_seconds: float | None = field(default=None, init=False)

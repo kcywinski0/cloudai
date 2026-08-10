@@ -119,6 +119,8 @@ class TestInDryRun:
             enable_cache_without_check=False,
             single_sbatch=False,
             log_file="debug.log",
+            junit_xml=None,
+            junit_classname=None,
         )
         with (
             patch("time.sleep", return_value=None),

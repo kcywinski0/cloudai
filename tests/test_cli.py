@@ -56,6 +56,15 @@ def test_hook_dir_is_available_on_run_commands(subcommand: str):
     assert "--hook-dir DIRECTORY" in result.output
 
 
+@pytest.mark.parametrize("subcommand", ["dry-run", "run", "generate-report"])
+def test_junit_options_are_available_on_execution_commands(subcommand: str):
+    result = CliRunner().invoke(main, [subcommand, "--help"])
+
+    assert result.exit_code == 0
+    assert "--junit-xml FILE" in result.output
+    assert "--junit-classname TEXT" in result.output
+
+
 @pytest.mark.parametrize(
     "subcommand", ["dry-run", "generate-report", "install", "list", "run", "uninstall", "verify-configs"]
 )

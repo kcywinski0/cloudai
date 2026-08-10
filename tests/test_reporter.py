@@ -121,6 +121,11 @@ class MyReporter(Reporter):
         MY_REPORT_CALLED += 1
 
 
+class FailingReporter(Reporter):
+    def generate(self) -> None:
+        raise RuntimeError("report failed")
+
+
 class TestGenerateReport:
     @pytest.fixture(autouse=True, scope="class")
     def setup(self):
@@ -157,6 +162,13 @@ class TestGenerateReport:
         slurm_system.reports = {"sr1": ReportConfig(enable=False)}
         generate_reports(slurm_system, TestScenario(name="ts", test_runs=[]), slurm_system.output_path)
         assert MY_REPORT_CALLED == 0
+
+    def test_report_failure_is_returned_without_raising(self, slurm_system: SlurmSystem) -> None:
+        Registry().update_scenario_report("sr1", FailingReporter, ReportConfig(enable=True))
+
+        failed = generate_reports(slurm_system, TestScenario(name="ts", test_runs=[]), slurm_system.output_path)
+
+        assert failed == {"sr1"}
 
 
 class TestGenerateReportPriority:
@@ -339,8 +351,9 @@ class TestSlurmReportItem:
 def test_report_order() -> None:
     reports = Registry().ordered_scenario_reports()
     assert reports[0][0] == "per_test"
-    assert reports[-3][0] == "status"
-    assert reports[-2][0] == "dse"
+    assert reports[-4][0] == "status"
+    assert reports[-3][0] == "dse"
+    assert reports[-2][0] == "junit"
     assert reports[-1][0] == "tarball"
 
 

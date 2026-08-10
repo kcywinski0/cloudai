@@ -17,21 +17,29 @@
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
+from xml.etree import ElementTree as ET
 
 import pytest
 from pydantic import ConfigDict
 
+from cloudai._core.exceptions import JobSubmissionError
 from cloudai.core import (
     BaseJob,
     BaseRunner,
+    ExecutionResults,
+    ExecutionStatus,
     JobStatusResult,
     System,
     TestDefinition,
     TestDependency,
     TestRun,
     TestScenario,
+    cancelled_result,
+    cleanup_failed_result,
 )
+from cloudai.models.scenario import JUnitReportConfig
 from cloudai.models.workload import CmdArgs
+from cloudai.reporter import JUnitReporter
 from cloudai.systems.slurm import SlurmSystem
 
 
@@ -111,6 +119,140 @@ class TestGetJobStatus:
         runner.runner_job_status_result = JobStatusResult(is_successful=False, error_message="runner job failed")
         res = runner.get_job_status(job)
         assert res == runner.runner_job_status_result
+
+
+class TestStructuredExecutionResults:
+    def test_initial_pending_result_is_persisted(self, runner: MyRunner):
+        document = ExecutionResults.from_file(runner.result_store.path)
+
+        assert len(document.results) == 1
+        assert document.results[0].status == ExecutionStatus.PENDING
+        assert document.results[0].case_name == 'case="tr-name" iter=0 step=0 action={}'
+
+    def test_dry_run_is_recorded_as_skipped(self, runner: MyRunner):
+        runner.submit_test(runner.test_scenario.test_runs[0])
+
+        assert runner.monitor_jobs() == 1
+        document = ExecutionResults.from_file(runner.result_store.path)
+        assert document.results[0].status == ExecutionStatus.SKIPPED
+        assert document.results[0].error_type == "cloudai.dry-run"
+
+    def test_workload_failure_is_recorded(self, runner: MyRunner, monkeypatch: pytest.MonkeyPatch):
+        runner.mode = "run"
+        runner.test_scenario.job_status_check = False
+        tr = runner.test_scenario.test_runs[0]
+        workload = cast(MyWorkload, tr.test)
+        workload.workload_status_result = JobStatusResult(False, "semantic failure")
+        monkeypatch.setattr(type(runner.system), "is_job_completed", lambda self, job: True)
+        runner.submit_test(tr)
+
+        runner.monitor_jobs()
+
+        [result] = ExecutionResults.from_file(runner.result_store.path).results
+        assert result.status == ExecutionStatus.FAILED
+        assert result.message == "semantic failure"
+
+    def test_submission_failure_is_recorded(self, runner: MyRunner, monkeypatch: pytest.MonkeyPatch):
+        def fail_submission(tr: TestRun) -> BaseJob:
+            raise JobSubmissionError(tr.name, "submit", "", "failed", "cannot submit")
+
+        monkeypatch.setattr(runner, "_submit_test", fail_submission)
+
+        with pytest.raises(SystemExit) as exc_info:
+            runner.submit_test(runner.test_scenario.test_runs[0])
+
+        assert exc_info.value.code == 1
+        [result] = ExecutionResults.from_file(runner.result_store.path).results
+        assert result.status == ExecutionStatus.SETUP_FAILED
+        assert result.error_type == "JobSubmissionError"
+
+    def test_shutdown_records_cancellation(self, runner: MyRunner, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(type(runner.system), "kill", lambda self, job: None)
+        runner.submit_test(runner.test_scenario.test_runs[0])
+
+        runner.shutdown()
+        runner.monitor_jobs()
+
+        [result] = ExecutionResults.from_file(runner.result_store.path).results
+        assert result.status == ExecutionStatus.CANCELLED
+
+    def test_result_persistence_failure_does_not_stop_execution(
+        self, runner: MyRunner, monkeypatch: pytest.MonkeyPatch
+    ):
+        def fail_to_persist(result) -> None:
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(runner.result_store, "upsert", fail_to_persist)
+
+        runner.submit_test(runner.test_scenario.test_runs[0])
+
+        assert len(runner.jobs) == 1
+
+    def test_live_junit_snapshot_tracks_state(self, runner: MyRunner):
+        config = JUnitReportConfig(enable=True)
+        reporter = JUnitReporter(runner.system, runner.test_scenario, runner.scenario_root, config)
+        runner.set_result_change_callback(reporter.generate_snapshot)
+
+        initial_result = ET.parse(runner.scenario_root / "junit.xml").find("./testsuite/testcase/error")
+        assert initial_result is not None and initial_result.attrib["type"] == "cloudai.incomplete"
+
+        runner.submit_test(runner.test_scenario.test_runs[0])
+        runner.monitor_jobs()
+
+        assert ET.parse(runner.scenario_root / "junit.xml").find("./testsuite/testcase/skipped") is not None
+
+    def test_cleanup_failure_only_marks_the_test_run_it_happened_for(self, runner: MyRunner):
+        clean_tr = runner.test_scenario.test_runs[0]
+        broken_tr = deepcopy(clean_tr)
+        broken_tr.name = "broken-tr"
+        job = BaseJob(clean_tr, 0)
+        runner.record_job_result(job, cleanup_failed_result("broken-tr: cleanup failed"), broken_tr)
+
+        runner.record_job_result(job, JobStatusResult(is_successful=True), clean_tr)
+        runner.record_job_result(job, JobStatusResult(is_successful=True), broken_tr)
+
+        document = ExecutionResults.from_file(runner.result_store.path)
+        results = {result.name: result.status for result in document.results}
+        assert results["tr-name"] == ExecutionStatus.PASSED
+        assert results["broken-tr"] == ExecutionStatus.CLEANUP_FAILED
+
+    def test_a_terminal_outcome_is_not_overwritten_by_a_later_one(self, runner: MyRunner):
+        tr = runner.test_scenario.test_runs[0]
+        job = BaseJob(tr, 0)
+        runner.record_job_result(job, cleanup_failed_result("cleanup failed"), tr)
+
+        runner.record_job_result(job, cancelled_result(), tr)
+
+        [result] = ExecutionResults.from_file(runner.result_store.path).results
+        assert result.status == ExecutionStatus.CLEANUP_FAILED
+
+    def test_batched_records_persist_and_notify_once(self, runner: MyRunner, monkeypatch: pytest.MonkeyPatch):
+        writes, notifications = [], []
+        monkeypatch.setattr("cloudai._core.execution.atomic_write_bytes", lambda path, payload: writes.append(payload))
+        runner.set_result_change_callback(lambda document: notifications.append(document))
+        notifications.clear()
+
+        with runner.batched_records():
+            for iteration in range(5):
+                runner.record(runner.test_scenario.test_runs[0], ExecutionStatus.RUNNING, job_id=str(iteration))
+
+        assert (len(writes), len(notifications)) == (1, 1)
+        assert b'"job_id": "4"' in writes[0]
+        assert notifications[0].results[0].job_id == "4"
+
+    def test_iterations_are_separate_cases(self, slurm_system: SlurmSystem, test_scenario: TestScenario):
+        test_scenario.test_runs[0].iterations = 2
+        runner = MyRunner("dry-run", slurm_system, test_scenario, slurm_system.output_path)
+        runner.submit_test(test_scenario.test_runs[0])
+
+        runner.monitor_jobs()
+        runner.monitor_jobs()
+
+        results = ExecutionResults.from_file(runner.result_store.path).results
+        assert [(result.iteration, result.status) for result in results] == [
+            (0, ExecutionStatus.SKIPPED),
+            (1, ExecutionStatus.SKIPPED),
+        ]
 
 
 class TestHandleDependencies:
